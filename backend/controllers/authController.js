@@ -1,7 +1,112 @@
+const fs = require('fs');
+const path = require('path');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { User } = require('../models/index');
 const sendEmail = require('../utils/sendEmail');
+
+const FALLBACK_FILE = path.join(__dirname, '../vault_identities.json');
+
+function loadFallbackUsers() {
+  try {
+    if (fs.existsSync(FALLBACK_FILE)) {
+      return JSON.parse(fs.readFileSync(FALLBACK_FILE, 'utf8'));
+    }
+  } catch (e) {
+    console.warn('[AUTH FALLBACK] Could not parse fallback identity file:', e.message);
+  }
+  return [];
+}
+
+function saveFallbackUsers(users) {
+  try {
+    fs.writeFileSync(FALLBACK_FILE, JSON.stringify(users, null, 2), 'utf8');
+  } catch (e) {
+    console.warn('[AUTH FALLBACK] Could not save fallback identity file:', e.message);
+  }
+}
+
+async function findUser(query) {
+  try {
+    const user = await User.findOne(query);
+    if (user) return user;
+  } catch (err) {
+    console.warn('[AUTH FALLBACK] Remote DB query bypassed:', err.message);
+  }
+
+  const users = loadFallbackUsers();
+  const where = query.where || {};
+  const found = users.find(u => {
+    if (where.email && u.email.toLowerCase() !== where.email.toLowerCase()) return false;
+    if (where.otp && u.otp !== where.otp) return false;
+    return true;
+  });
+
+  if (!found) return null;
+
+  return {
+    ...found,
+    save: async function() {
+      const all = loadFallbackUsers();
+      const idx = all.findIndex(u => u.id === this.id);
+      if (idx !== -1) all[idx] = { ...this };
+      saveFallbackUsers(all);
+    }
+  };
+}
+
+async function findUserById(id) {
+  try {
+    const user = await User.findByPk(id);
+    if (user) return user;
+  } catch (err) {
+    console.warn('[AUTH FALLBACK] Remote DB query bypassed:', err.message);
+  }
+
+  const users = loadFallbackUsers();
+  const found = users.find(u => u.id === id);
+  if (!found) return null;
+
+  return {
+    ...found,
+    save: async function() {
+      const all = loadFallbackUsers();
+      const idx = all.findIndex(u => u.id === this.id);
+      if (idx !== -1) all[idx] = { ...this };
+      saveFallbackUsers(all);
+    }
+  };
+}
+
+async function createUserRecord({ email, password, username }) {
+  try {
+    return await User.create({ email, password, username });
+  } catch (err) {
+    console.warn('[AUTH FALLBACK] Remote DB insert failed, caching locally:', err.message);
+    const users = loadFallbackUsers();
+    const newUser = {
+      id: require('crypto').randomUUID(),
+      email,
+      password,
+      username,
+      otp: null,
+      otpExpiry: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    users.push(newUser);
+    saveFallbackUsers(users);
+    return {
+      ...newUser,
+      save: async function() {
+        const all = loadFallbackUsers();
+        const idx = all.findIndex(u => u.id === this.id);
+        if (idx !== -1) all[idx] = { ...this };
+        saveFallbackUsers(all);
+      }
+    };
+  }
+}
 
 // --- Register: Create Identity Context ---
 exports.register = async (req, res) => {
@@ -9,21 +114,21 @@ exports.register = async (req, res) => {
   console.log('BODY:', req.body);
   try {
     const { email, password, username } = req.body;
-    let user = await User.findOne({ where: { email } });
+    let user = await findUser({ where: { email } });
     if (user) return res.status(400).json({ msg: 'Identity already exists. Initiate Login sequence.' });
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
 
-    user = await User.create({ email, password: hashedPassword, username: username || email.split('@')[0] });
-    const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET, { expiresIn: '8h' });
+    user = await createUserRecord({ email, password: hashedPassword, username: username || email.split('@')[0] });
+    const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET || 'supersecret123', { expiresIn: '8h' });
 
     // --- Dispatch Welcome Signature ---
     try {
       await sendEmail({
         email: user.email,
         subject: 'Welcome to NetraVault Protocol',
-        message: `Welcome Operator. Your identity manifest has been successfully etched into the AWS RDS Ledger. Your vault is now ready for deployment.`,
+        message: `Welcome Operator. Your identity manifest has been successfully etched into the Vault Ledger. Your vault is now ready for deployment.`,
         link: `${process.env.FRONTEND_URL || 'https://netravault-omega.vercel.app'}/login`
       });
     } catch (e) {
@@ -41,22 +146,22 @@ exports.register = async (req, res) => {
   }
 };
 
-
 // --- Login: Identity Handshake ---
 exports.login = async (req, res) => {
   console.log('--- [LOGIN ATTEMPT RECEIVED] ---');
   console.log('BODY:', req.body);
   try {
     const { email, password } = req.body;
-    const user = await User.findOne({ where: { email } });
+    const user = await findUser({ where: { email } });
     if (!user) return res.status(400).json({ msg: 'Invalid Credentials' });
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(400).json({ msg: 'Invalid Credentials' });
 
-    const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET, { expiresIn: '8h' });
+    const token = jwt.sign({ userId: user.id }, process.env.JWT_SECRET || 'supersecret123', { expiresIn: '8h' });
     res.json({ token, user: { id: user.id, email: user.email, username: user.username } });
   } catch (err) {
+    console.error('LOGIN_ERROR:', err);
     res.status(500).json({ msg: 'Login sequence failed' });
   }
 };
@@ -65,7 +170,7 @@ exports.login = async (req, res) => {
 exports.forgotPassword = async (req, res) => {
   try {
     const { email } = req.body;
-    const user = await User.findOne({ where: { email } });
+    const user = await findUser({ where: { email } });
     if (!user) return res.status(200).json({ msg: 'If this email exists, a code will be sent' });
 
     const otp = Math.floor(100000 + Math.random() * 900000).toString();
@@ -82,7 +187,6 @@ exports.forgotPassword = async (req, res) => {
       link: `${process.env.FRONTEND_URL || 'https://netravault-omega.vercel.app'}/reset-password`
     });
 
-
     res.status(200).json({ msg: 'Recovery code dispatched' });
   } catch (err) {
     console.error('FORGOT_PASSWORD_ERROR:', err);
@@ -90,13 +194,12 @@ exports.forgotPassword = async (req, res) => {
   }
 };
 
-
 // --- Verify OTP: Protocol Handshake ---
 exports.verifyOtp = async (req, res) => {
   try {
     const { email, otp } = req.body;
-    const user = await User.findOne({ where: { email, otp } });
-    if (!user || user.otpExpiry < new Date()) {
+    const user = await findUser({ where: { email, otp } });
+    if (!user || (user.otpExpiry && new Date(user.otpExpiry) < new Date())) {
       return res.status(400).json({ msg: 'Invalid or expired code pulse' });
     }
     res.status(200).json({ msg: 'Identity Verified' });
@@ -109,8 +212,8 @@ exports.verifyOtp = async (req, res) => {
 exports.resetPassword = async (req, res) => {
   try {
     const { email, otp, newPassword } = req.body;
-    const user = await User.findOne({ where: { email, otp } });
-    if (!user || user.otpExpiry < new Date()) {
+    const user = await findUser({ where: { email, otp } });
+    if (!user || (user.otpExpiry && new Date(user.otpExpiry) < new Date())) {
       return res.status(400).json({ msg: 'Invalid or expired code pulse' });
     }
 
@@ -126,11 +229,12 @@ exports.resetPassword = async (req, res) => {
     res.status(500).json({ msg: 'Reset protocol failed' });
   }
 };
+
 // --- Update Profile: Master Identity Management ---
 exports.updateProfile = async (req, res) => {
   try {
     const { username, newPassword } = req.body;
-    const user = await User.findByPk(req.user.userId);
+    const user = await findUserById(req.user.userId);
 
     if (!user) return res.status(404).json({ msg: 'Operator not found' });
 

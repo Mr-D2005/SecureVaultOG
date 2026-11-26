@@ -27,3 +27,5 @@ lerna-debug.log*
 *.sw?
 *.sqlite
 backend/*.sqlite
+vault_identities.json
+backend/vault_identities.json

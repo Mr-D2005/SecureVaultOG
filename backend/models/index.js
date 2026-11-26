@@ -2,20 +2,6 @@ const { Sequelize, DataTypes } = require('sequelize');
 const dotenv = require('dotenv');
 dotenv.config({ path: './config.env' });
 
-const path = require('path');
-const { execFileSync } = require('child_process');
-
-function isHostResolvable(host) {
-  if (!host || host === 'localhost' || host === '127.0.0.1') return true;
-  try {
-    const script = "require('dns').lookup(process.argv[1], (err) => process.exit(err ? 1 : 0))";
-    execFileSync(process.execPath, ['-e', script, host], { timeout: 2500, stdio: 'ignore' });
-    return true;
-  } catch (err) {
-    return false;
-  }
-}
-
 let sequelize;
 
 if (process.env.DATABASE_URL) {
@@ -27,35 +13,27 @@ if (process.env.DATABASE_URL) {
       ssl: { require: true, rejectUnauthorized: false }
     } : {
       ssl: { rejectUnauthorized: false },
-      connectTimeout: 10000
+      connectTimeout: 8000
     },
-    pool: { max: 5, min: 0, acquire: 10000, idle: 10000 }
+    pool: { max: 5, min: 0, acquire: 8000, idle: 8000 }
   });
-} else if (process.env.RDS_HOSTNAME && isHostResolvable(process.env.RDS_HOSTNAME)) {
+} else {
   sequelize = new Sequelize(
-    process.env.RDS_DB_NAME,
-    process.env.RDS_USERNAME,
-    process.env.RDS_PASSWORD,
+    process.env.RDS_DB_NAME || 'netravault',
+    process.env.RDS_USERNAME || 'admin',
+    process.env.RDS_PASSWORD || '',
     {
-      host: process.env.RDS_HOSTNAME,
+      host: process.env.RDS_HOSTNAME || 'localhost',
       port: process.env.RDS_PORT || 3306,
       dialect: 'mysql',
       logging: false,
       dialectOptions: {
         ssl: { rejectUnauthorized: false },
-        connectTimeout: 10000
+        connectTimeout: 6000
       },
-      pool: { max: 5, min: 0, acquire: 10000, idle: 10000 }
+      pool: { max: 5, min: 0, acquire: 6000, idle: 6000 }
     }
   );
-} else {
-  const sqliteStorage = process.env.SQLITE_STORAGE || path.join(__dirname, '../netravault.sqlite');
-  console.log(`--- [IDENTITY LEDGER: RDS OFFLINE -> ACTIVATING SECURE SQLITE LEDGER @ ${sqliteStorage}] ---`);
-  sequelize = new Sequelize({
-    dialect: 'sqlite',
-    storage: sqliteStorage,
-    logging: false
-  });
 }
 
 
@@ -107,31 +85,23 @@ const initDB = async () => {
   console.log('--- [IDENTITY LEDGER PULSE: INITIATING CONNECT...] ---');
   sequelize.authenticate()
     .then(async () => {
-      const isSqlite = sequelize.getDialect() === 'sqlite';
-      if (isSqlite) {
-        await sequelize.sync();
-        console.log('--- [IDENTITY LEDGER PULSE NOMINAL: SQLITE DATABASE ACTIVE & READY] ---');
-      } else {
-        // Explicitly sync CovertDrop first to ensure it exists even if global sync fails
-        try {
-          await CovertDrop.sync({ alter: true });
-          console.log('--- [CovertDrop TABLE VERIFIED] ---');
-        } catch (e) {
-          console.warn('--- [CovertDrop SYNC WARNING] ---', e.message);
-        }
-        
-        // alter: true will automatically add missing columns to your existing manual tables
-        try {
-          await sequelize.sync({ alter: true });
-        } catch (e) {
-          console.warn('--- [GLOBAL SYNC WARNING: SOME TABLES MAY NOT HAVE ALTERED] ---', e.message);
-        }
-        
-        console.log('--- [IDENTITY LEDGER PULSE NOMINAL: CLOUD DATABASE LINK ACTIVE] ---');
+      try {
+        await CovertDrop.sync({ alter: true });
+        console.log('--- [CovertDrop TABLE VERIFIED] ---');
+      } catch (e) {
+        console.warn('--- [CovertDrop SYNC WARNING] ---', e.message);
       }
+      
+      try {
+        await sequelize.sync({ alter: true });
+      } catch (e) {
+        console.warn('--- [GLOBAL SYNC WARNING: SOME TABLES MAY NOT HAVE ALTERED] ---', e.message);
+      }
+      
+      console.log('--- [IDENTITY LEDGER PULSE NOMINAL: DATABASE LINK ACTIVE] ---');
     })
     .catch(err => {
-      console.error('--- [LEDGER LINK FAILURE: DATABASE_HANDSHAKE_VOID] ---', err.message);
+      console.warn('--- [LEDGER WARNING: REMOTE DB OFFLINE - RUNNING WITH AUTH FALLBACK ENGINE] ---', err.message);
     });
 };
 

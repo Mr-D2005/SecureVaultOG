@@ -78,14 +78,18 @@ app.get('/api/health/aws', async (req, res) => {
     await sequelize.authenticate();
     
     // Scan Tables
-    const isSqlite = sequelize.getDialect() === 'sqlite';
-    const [results] = isSqlite 
-      ? await sequelize.query("SELECT name FROM sqlite_master WHERE type='table'") 
-      : await sequelize.query("SHOW TABLES");
-    diagnostics.tables = results.map(r => Object.values(r)[0]);
+    try {
+      const isPostgres = sequelize.getDialect() === 'postgres';
+      const [results] = isPostgres
+        ? await sequelize.query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        : await sequelize.query("SHOW TABLES");
+      diagnostics.tables = results.map(r => Object.values(r)[0]);
+    } catch (tblErr) {
+      diagnostics.tables = [];
+    }
     
     // Test Write: Create a temporary diagnostic entry
-    diagnostics.rds = isSqlite ? 'CONNECTED (SQLITE_FALLBACK)' : 'CONNECTED (READ_WRITE)';
+    diagnostics.rds = 'CONNECTED (READ_WRITE)';
 
     const testEntry = await ThreatScan.create({ 
       targetUrl: 'DIAGNOSTIC_PROBE', 
