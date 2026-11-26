@@ -78,11 +78,14 @@ app.get('/api/health/aws', async (req, res) => {
     await sequelize.authenticate();
     
     // Scan Tables
-    const [results] = await sequelize.query("SHOW TABLES");
+    const isSqlite = sequelize.getDialect() === 'sqlite';
+    const [results] = isSqlite 
+      ? await sequelize.query("SELECT name FROM sqlite_master WHERE type='table'") 
+      : await sequelize.query("SHOW TABLES");
     diagnostics.tables = results.map(r => Object.values(r)[0]);
     
     // Test Write: Create a temporary diagnostic entry
-    diagnostics.rds = 'CONNECTED (READ_ONLY)';
+    diagnostics.rds = isSqlite ? 'CONNECTED (SQLITE_FALLBACK)' : 'CONNECTED (READ_WRITE)';
 
     const testEntry = await ThreatScan.create({ 
       targetUrl: 'DIAGNOSTIC_PROBE', 
@@ -90,7 +93,6 @@ app.get('/api/health/aws', async (req, res) => {
       logs: ['PERM_TEST']
     });
     await testEntry.destroy();
-    diagnostics.rds = 'CONNECTED (READ_WRITE)';
 
   } catch (e) {
     diagnostics.rds = `RDS_FAIL: ${e.message}`;

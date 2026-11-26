@@ -25,4 +25,5 @@ lerna-debug.log*
 *.njsproj
 *.sln
 *.sw?
-
+*.sqlite
+backend/*.sqlite
